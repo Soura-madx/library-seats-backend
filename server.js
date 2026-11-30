@@ -14,6 +14,10 @@ app.use(express.json({ limit: '1mb' }));
 
 app.get('/api/health', (req, res) => res.json({ ok: true }));
 
+app.get('/',(req,res)=>{
+    res.send('hi')
+})
+
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/admin', require('./routes/admin'));
 app.use('/api/seats', require('./routes/seats'));

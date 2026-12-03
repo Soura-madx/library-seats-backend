@@ -8,6 +8,17 @@ function startOfDayIST(date = new Date()) {
   return new Date(shifted.getTime() - IST_OFFSET_MS);
 }
 
+// Calendar months add karta hai (IST). 31 Jan + 1 month = 28/29 Feb
+function addMonths(date, months) {
+  const s = new Date(startOfDayIST(date).getTime() + IST_OFFSET_MS);
+  const day = s.getUTCDate();
+  s.setUTCDate(1);
+  s.setUTCMonth(s.getUTCMonth() + months);
+  const last = new Date(Date.UTC(s.getUTCFullYear(), s.getUTCMonth() + 1, 0)).getUTCDate();
+  s.setUTCDate(Math.min(day, last));
+  return new Date(s.getTime() - IST_OFFSET_MS);
+}
+
 // Accepts 'YYYY-MM-DD' or any ISO date string. Returns IST midnight Date or null.
 function parseDateInput(value) {
   if (!value) return null;
@@ -36,4 +47,4 @@ function getStatus(expiry, now = new Date()) {
   return { status: 'active', days_left: d };
 }
 
-module.exports = { startOfDayIST, parseDateInput, addDays, daysLeft, getStatus, DAY_MS };
+module.exports = { startOfDayIST, parseDateInput, addDays, addMonths, daysLeft, getStatus, DAY_MS };

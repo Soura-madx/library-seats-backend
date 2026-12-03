@@ -44,12 +44,12 @@ router.get(
     let renewal_total = 0;
     let admission_count = 0;
     let renewal_count = 0;
-    payments.forEach((p) => {
+        payments.forEach((p) => {
       total += p.amount;
       if (p.type === 'admission') {
         admission_total += p.amount;
         admission_count++;
-      } else {
+      } else if (p.type === 'renewal') {
         renewal_total += p.amount;
         renewal_count++;
       }

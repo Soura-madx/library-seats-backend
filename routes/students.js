@@ -5,8 +5,8 @@ const Student = require('../models/Student');
 const Payment = require('../models/Payment');
 const asyncHandler = require('../utils/asyncHandler');
 const { authOwner } = require('../middleware/auth');
-const { parseDateInput, startOfDayIST, addDays } = require('../utils/dates');
-const { SHIFTS, getAvailableShifts, buildSeatView } = require('../utils/seatLogic');
+const { parseDateInput, startOfDayIST, addMonths } = require('../utils/dates');
+const { LEGACY_SLOTS, findConflicts, buildSeatView, rangeLabel } = require('../utils/seatLogic');
 
 router.use(authOwner);
 
@@ -31,17 +31,35 @@ router.get(
   })
 );
 
-// POST /api/students  -> assign student to a seat/shift (with conflict validation)
+// POST /api/students -> student assign (time conflict check ke saath)
 router.post(
   '/',
   asyncHandler(async (req, res) => {
-    const { seat_id, name, phone, shift, fee_amount, join_date, expiry_date } = req.body;
+    const { seat_id, name, phone, fee_amount, join_date, expiry_date } = req.body;
 
     if (!mongoose.isValidObjectId(seat_id)) return bad(res, 'Valid seat_id required');
     if (!name || !String(name).trim()) return bad(res, 'Student name required');
     const p = cleanPhone(phone);
     if (p.length !== 10) return bad(res, 'WhatsApp phone must be 10 digits');
-    if (!SHIFTS.includes(shift)) return bad(res, `Shift must be one of: ${SHIFTS.join(', ')}`);
+
+    let start = req.body.start_hour;
+    let duration = req.body.duration_hours;
+    if ((duration === undefined || duration === null) && LEGACY_SLOTS[req.body.shift]) {
+      start = LEGACY_SLOTS[req.body.shift].start;
+      duration = LEGACY_SLOTS[req.body.shift].duration;
+    }
+    duration = Number(duration);
+    if (!Number.isInteger(duration) || duration < 1 || duration > 24) return bad(res, 'duration_hours 1 se 24 ke beech hona chahiye');
+    start = duration === 24 ? 0 : Number(start ?? 0);
+    if (!Number.isInteger(start) || start < 0 || start > 23) return bad(res, 'start_hour 0 se 23 ke beech hona chahiye');
+
+    const plan_months = Number(req.body.plan_months || 1);
+    if (!Number.isInteger(plan_months) || plan_months < 1 || plan_months > 36) return bad(res, 'plan_months 1 se 36');
+    const discount_percent = Number(req.body.discount_percent || 0);
+    if (!Number.isFinite(discount_percent) || discount_percent < 0 || discount_percent > 100) return bad(res, 'discount_percent 0 se 100');
+    const discount_flat = Number(req.body.discount_flat || 0);
+    if (!Number.isFinite(discount_flat) || discount_flat < 0) return bad(res, 'Invalid discount_flat');
+
     const fee = Number(fee_amount);
     if (!Number.isFinite(fee) || fee < 0) return bad(res, 'Valid fee_amount required');
     const join = parseDateInput(join_date);
@@ -53,31 +71,35 @@ router.post(
     const seat = await Seat.findOne({ _id: seat_id, library_id: req.libraryId });
     if (!seat) return res.status(404).json({ message: 'Seat not found' });
 
-    // App-level conflict check (friendly message) ...
     const active = await Student.find({
       library_id: req.libraryId,
       seat_id: seat._id,
       status: 'active',
     }).lean();
-    const available = getAvailableShifts(active);
-    if (!available.includes(shift)) {
+
+    const conflicts = findConflicts(active, start, duration);
+    if (conflicts.length) {
+      const list = conflicts
+        .map((c) => `${c.name} (${rangeLabel(c.start_hour, c.duration_hours)})`)
+        .join(', ');
       return res.status(409).json({
-        message:
-          available.length === 0
-            ? `Seat ${seat.seat_number} is fully occupied`
-            : `${shift} is not available on seat ${seat.seat_number}. Available: ${available.join(', ')}`,
-        available_shifts: available,
+        message: `Seat ${seat.seat_number} par ye time pehle se booked hai: ${list}`,
       });
     }
 
-    // ... and DB-level unique partial index guarantees no race-condition double booking.
+    // DB ka unique partial index race-condition mein bhi double booking rokta hai
     const student = await Student.create({
       library_id: req.libraryId,
       seat_id: seat._id,
       seat_number: seat.seat_number,
       name: String(name).trim(),
       phone: p,
-      shift,
+      start_hour: start,
+      duration_hours: duration,
+      plan_months,
+      discount_percent,
+      discount_flat,
+            offer_label: String(req.body.offer_label || '').trim().slice(0, 40),
       fee_amount: fee,
       join_date: join,
       expiry_date: expiry,
@@ -99,7 +121,7 @@ router.post(
   })
 );
 
-// PUT /api/students/:id -> edit details (name, phone, fee_amount, expiry_date)
+// PUT /api/students/:id -> name, phone, fee_amount, expiry_date
 router.put(
   '/:id',
   asyncHandler(async (req, res) => {
@@ -136,9 +158,8 @@ router.put(
   })
 );
 
-// POST /api/students/:id/renew  { amount? }  -> +30 days and log payment
-// If the membership is already expired, the 30 days are counted from today,
-// otherwise from the current expiry date.
+// POST /api/students/:id/renew  { months?, amount? }
+// Expired ho to aaj se months count hote hain, warna purani expiry se.
 router.post(
   '/:id/renew',
   asyncHandler(async (req, res) => {
@@ -150,6 +171,9 @@ router.post(
     });
     if (!student) return res.status(404).json({ message: 'Active student not found' });
 
+    const months = Number(req.body.months || 1);
+    if (!Number.isInteger(months) || months < 1 || months > 36) return bad(res, 'months 1 se 36 ke beech hone chahiye');
+
     let amount = student.fee_amount;
     if (req.body.amount !== undefined && req.body.amount !== '') {
       amount = Number(req.body.amount);
@@ -159,7 +183,8 @@ router.post(
     const today = startOfDayIST();
     const previous = student.expiry_date;
     const base = startOfDayIST(previous) > today ? startOfDayIST(previous) : today;
-    student.expiry_date = addDays(base, 30);
+    student.expiry_date = addMonths(base, months);
+    student.plan_months = months;
     await student.save();
 
     const payment = await Payment.create({
@@ -179,7 +204,74 @@ router.post(
   })
 );
 
-// POST /api/students/:id/vacate -> frees the seat/shift immediately
+// POST /api/students/:id/change-shift  { start_hour, duration_hours, fee_amount?, extra_amount? }
+router.post(
+  '/:id/change-shift',
+  asyncHandler(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return bad(res, 'Invalid id');
+    const student = await Student.findOne({
+      _id: req.params.id,
+      library_id: req.libraryId,
+      status: 'active',
+    });
+    if (!student) return res.status(404).json({ message: 'Active student not found' });
+
+    const duration = Number(req.body.duration_hours);
+    if (!Number.isInteger(duration) || duration < 1 || duration > 24) return bad(res, 'duration_hours 1 se 24 ke beech hona chahiye');
+    const start = duration === 24 ? 0 : Number(req.body.start_hour ?? 0);
+    if (!Number.isInteger(start) || start < 0 || start > 23) return bad(res, 'start_hour 0 se 23 ke beech hona chahiye');
+
+    // Is student ko chhodke baaki active students se overlap check
+    const others = await Student.find({
+      library_id: req.libraryId,
+      seat_id: student.seat_id,
+      status: 'active',
+      _id: { $ne: student._id },
+    }).lean();
+    const conflicts = findConflicts(others, start, duration);
+    if (conflicts.length) {
+      const list = conflicts.map((c) => `${c.name} (${rangeLabel(c.start_hour, c.duration_hours)})`).join(', ');
+      return res.status(409).json({
+        message: `Seat ${student.seat_number} par ye time pehle se booked hai: ${list}`,
+      });
+    }
+
+    if (req.body.fee_amount !== undefined && req.body.fee_amount !== '') {
+      const fee = Number(req.body.fee_amount);
+      if (!Number.isFinite(fee) || fee < 0) return bad(res, 'Invalid fee_amount');
+      student.fee_amount = fee;
+    }
+    let extra = 0;
+    if (req.body.extra_amount !== undefined && req.body.extra_amount !== '') {
+      extra = Number(req.body.extra_amount);
+      if (!Number.isFinite(extra) || extra < 0) return bad(res, 'Invalid extra_amount');
+    }
+
+    student.start_hour = start;
+    student.duration_hours = duration;
+    student.shift = duration >= 24 ? 'Full Day' : `${duration} Hours`;
+    await student.save(); // slot_keys apne aap dobara bante hain
+
+    if (extra > 0) {
+      await Payment.create({
+        library_id: req.libraryId,
+        student_id: student._id,
+        seat_id: student.seat_id,
+        seat_number: student.seat_number,
+        student_name: student.name,
+        amount: extra,
+        type: 'shift_change',
+        paid_on: new Date(),
+        previous_expiry: student.expiry_date,
+        new_expiry: student.expiry_date,
+      });
+    }
+
+    res.json({ student, seat: await seatViewById(student.seat_id, req.libraryId) });
+  })
+);
+
+// POST /api/students/:id/vacate
 router.post(
   '/:id/vacate',
   asyncHandler(async (req, res) => {
@@ -187,7 +279,7 @@ router.post(
     const student = await Student.findOneAndUpdate(
       { _id: req.params.id, library_id: req.libraryId, status: 'active' },
       { status: 'vacated', vacated_at: new Date() },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (!student) return res.status(404).json({ message: 'Active student not found' });
     res.json({ student, seat: await seatViewById(student.seat_id, req.libraryId) });

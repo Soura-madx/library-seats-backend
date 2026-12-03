@@ -1,49 +1,30 @@
 const { getStatus } = require('./dates');
 
-const SHIFTS = ['Full Day', 'Morning', 'Evening'];
-
-// Which half-slots each shift occupies. Full Day takes both.
-const SLOT_MAP = {
-  'Full Day': ['M', 'E'],
-  Morning: ['M'],
-  Evening: ['E'],
+// Purane Morning/Evening/Full Day students ko ghanton mein badalne ke liye
+const LEGACY_SLOTS = {
+  'Full Day': { start: 0, duration: 24 },
+  Morning: { start: 6, duration: 12 },
+  Evening: { start: 18, duration: 12 },
 };
 
-// Rules:
-// Full Day active            -> nothing else available
-// Morning active             -> only Evening available
-// Evening active             -> only Morning available
-// Morning + Evening active   -> seat fully occupied
-function getAvailableShifts(activeStudents) {
-  const taken = new Set();
-  activeStudents.forEach((s) => (SLOT_MAP[s.shift] || []).forEach((k) => taken.add(k)));
-  const available = [];
-  if (!taken.has('M') && !taken.has('E')) available.push('Full Day');
-  if (!taken.has('M')) available.push('Morning');
-  if (!taken.has('E')) available.push('Evening');
-  return available;
+const pad = (n) => String(n).padStart(2, '0');
+const hoursOf = (start, duration) =>
+  Array.from({ length: duration }, (_, i) => (start + i) % 24);
+const slotKeysFor = (start, duration) => hoursOf(start, duration).map((h) => `h${h}`);
+const rangeLabel = (start, duration) =>
+  duration >= 24 ? '24 hours' : `${pad(start)}:00-${pad((start + duration) % 24)}:00`;
+
+function resolveSlot(s) {
+  if (Number.isInteger(s.start_hour) && Number.isInteger(s.duration_hours)) {
+    return { start: s.start_hour, duration: s.duration_hours };
+  }
+  const l = LEGACY_SLOTS[s.shift];
+  return l ? { start: l.start, duration: l.duration } : { start: 0, duration: 24 };
 }
 
-function decorateStudent(s) {
-  if (!s) return null;
-  return {
-    _id: s._id,
-    seat_id: s.seat_id,
-    seat_number: s.seat_number,
-    name: s.name,
-    phone: s.phone,
-    shift: s.shift,
-    fee_amount: s.fee_amount,
-    join_date: s.join_date,
-    expiry_date: s.expiry_date,
-    status: s.status,
-    ...getStatus(s.expiry_date), // adds: status overwritten? no -> see below
-  };
-}
-
-// NOTE: student.status is 'active'|'vacated' (DB), color status is `color_status`.
 function decorate(s) {
   if (!s) return null;
+  const { start, duration } = resolveSlot(s);
   const { status: colorStatus, days_left } = getStatus(s.expiry_date);
   return {
     _id: s._id,
@@ -52,34 +33,71 @@ function decorate(s) {
     name: s.name,
     phone: s.phone,
     shift: s.shift,
+    start_hour: start,
+    duration_hours: duration,
+    plan_months: s.plan_months || 1,
     fee_amount: s.fee_amount,
     join_date: s.join_date,
     expiry_date: s.expiry_date,
     status: s.status,
-    color_status: colorStatus, // 'active' (green) | 'expiring' (yellow) | 'expired' (red)
+    color_status: colorStatus, // 'active' | 'expiring' | 'expired'
     days_left,
   };
 }
 
+function occupiedSet(students) {
+  const set = new Set();
+  students.forEach((s) => {
+    const { start, duration } = resolveSlot(s);
+    hoursOf(start, duration).forEach((h) => set.add(h));
+  });
+  return set;
+}
+
+const hasFreeTime = (students) => occupiedSet(students).size < 24;
+
+// Jo active students is time se overlap karte hain
+function findConflicts(students, start, duration) {
+  const want = new Set(hoursOf(start, duration));
+  return students
+    .filter((s) => {
+      const slot = resolveSlot(s);
+      return hoursOf(slot.start, slot.duration).some((h) => want.has(h));
+    })
+    .map(decorate);
+}
+
 function buildSeatView(seat, activeStudents) {
-  const full = activeStudents.find((s) => s.shift === 'Full Day');
-  const morning = activeStudents.find((s) => s.shift === 'Morning');
-  const evening = activeStudents.find((s) => s.shift === 'Evening');
-  const available_shifts = getAvailableShifts(activeStudents);
-  const occupants = [full, morning, evening].filter(Boolean).map(decorate);
+  const list = activeStudents.map(decorate).sort((a, b) => a.start_hour - b.start_hour);
+  const hours = new Array(24).fill(null);
+  list.forEach((s) => {
+    hoursOf(s.start_hour, s.duration_hours).forEach((h) => {
+      hours[h] = { student_id: String(s._id), color_status: s.color_status };
+    });
+  });
+  const free_hours = hours.filter((h) => !h).length;
 
   return {
     _id: seat._id,
     seat_number: seat.seat_number,
-    full_day: decorate(full),
-    morning: decorate(morning),
-    evening: decorate(evening),
-    available_shifts,
-    is_fully_occupied: available_shifts.length === 0,
-    is_empty: activeStudents.length === 0,
-    has_expiring: occupants.some((o) => o.color_status === 'expiring'),
-    has_expired: occupants.some((o) => o.color_status === 'expired'),
+    students: list,
+    hours, // 24 entries: null (khaali) ya { student_id, color_status }
+    free_hours,
+    is_empty: list.length === 0,
+    is_fully_occupied: free_hours === 0,
+    has_expiring: list.some((s) => s.color_status === 'expiring'),
+    has_expired: list.some((s) => s.color_status === 'expired'),
   };
 }
 
-module.exports = { SHIFTS, SLOT_MAP, getAvailableShifts, buildSeatView, decorate };
+module.exports = {
+  LEGACY_SLOTS,
+  hoursOf,
+  slotKeysFor,
+  rangeLabel,
+  resolveSlot,
+  decorate,
+  hasFreeTime,
+  findConflicts,
+  buildSeatView,
+};

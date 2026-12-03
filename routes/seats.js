@@ -5,17 +5,17 @@ const Student = require('../models/Student');
 const asyncHandler = require('../utils/asyncHandler');
 const { authOwner } = require('../middleware/auth');
 const { startOfDayIST, addDays } = require('../utils/dates');
-const { buildSeatView } = require('../utils/seatLogic');
+const { buildSeatView, hasFreeTime } = require('../utils/seatLogic');
 
 router.use(authOwner);
 
-// GET /api/seats/summary  -> top bar metrics
+// GET /api/seats/summary
 router.get(
   '/summary',
   asyncHandler(async (req, res) => {
     const library_id = req.libraryId;
     const today = startOfDayIST();
-    const soonEnd = addDays(today, 4); // today + 3 days inclusive
+    const soonEnd = addDays(today, 4);
 
     const [total_seats, active_students, expiring_soon, expired, due_today, seats, active] =
       await Promise.all([
@@ -25,7 +25,7 @@ router.get(
         Student.countDocuments({ library_id, status: 'active', expiry_date: { $lt: today } }),
         Student.countDocuments({ library_id, status: 'active', expiry_date: { $gte: today, $lt: addDays(today, 1) } }),
         Seat.find({ library_id }).select('_id').lean(),
-        Student.find({ library_id, status: 'active' }).select('seat_id shift').lean(),
+        Student.find({ library_id, status: 'active' }).select('seat_id shift start_hour duration_hours').lean(),
       ]);
 
     const bySeat = new Map();
@@ -34,15 +34,12 @@ router.get(
       if (!bySeat.has(k)) bySeat.set(k, []);
       bySeat.get(k).push(s);
     });
-    const { getAvailableShifts } = require('../utils/seatLogic');
-    const available_seats = seats.filter(
-      (s) => getAvailableShifts(bySeat.get(String(s._id)) || []).length > 0
-    ).length;
+    const available_seats = seats.filter((s) => hasFreeTime(bySeat.get(String(s._id)) || [])).length;
 
     res.json({
       total_seats,
       active_students,
-      expiring_soon, // expiring within next 3 days (includes today)
+      expiring_soon,
       due_today,
       expired,
       expiring_or_due: expiring_soon,
@@ -72,7 +69,7 @@ router.get(
 
     let views = seats.map((seat) => buildSeatView(seat, bySeat.get(String(seat._id)) || []));
 
-    if (filter === 'available') views = views.filter((v) => v.available_shifts.length > 0);
+    if (filter === 'available') views = views.filter((v) => v.free_hours > 0);
     else if (filter === 'expiring') views = views.filter((v) => v.has_expiring);
     else if (filter === 'expired') views = views.filter((v) => v.has_expired);
 
@@ -80,7 +77,7 @@ router.get(
   })
 );
 
-// GET /api/seats/:id  -> single seat (for the modal)
+// GET /api/seats/:id
 router.get(
   '/:id',
   asyncHandler(async (req, res) => {
